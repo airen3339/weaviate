@@ -196,7 +196,7 @@ func setupPopulatedLazyIndex(ctx context.Context, t *testing.T) *Index {
 	shardResolver := resolver.NewShardResolver(class.Class, class.MultiTenancyConfig.Enabled, mockSchema)
 
 	newIndexFn := func(lazy bool, vectorConfigs map[string]schemaConfig.VectorIndexConfig) *Index {
-		idx, err := NewIndex(ctx, IndexConfig{
+		idx, err := NewIndex(ctx, nil, IndexConfig{
 			RootPath:              dirName,
 			ClassName:             schema.ClassName(className),
 			ReplicationFactor:     1,
