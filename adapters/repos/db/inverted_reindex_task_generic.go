@@ -1845,6 +1845,11 @@ func (t *ShardReindexTaskGeneric) trimOlderGenerationsLocked(
 		if gen >= currentGenN {
 			continue
 		}
+		if fileExistsInDir(filepath.Join(migsDir, entry.Name()), finalizedSentinel) {
+			// The trim only defers this: the next start's finalize removes every
+			// gen below the effective one, this record included.
+			continue
+		}
 		t.removeAllSafe(logger, filepath.Join(migsDir, entry.Name()))
 	}
 }

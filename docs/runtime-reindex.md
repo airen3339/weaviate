@@ -968,6 +968,7 @@ transitions write fsync'd sentinel files:
 | `payload.mig` | JSON dump of the typed `ReindexTaskPayload` + task descriptor. Written by `persistRecoveryRecord` before the first iteration. Source of truth for `DiscoverInFlightReindexTasks`. |
 | `progress.mig` | Per-iteration progress checkpoint. |
 | `properties.mig` | List of properties this task targets on this shard. |
+| `finalized.mig` | The tracker's ingest→canonical promotion already ran. Written by `FinalizeCompletedMigrations` only for a promotion the schema has not caught up with yet; see §9.7. |
 
 Per-prop variants exist for `swapped.mig` (one per property) so a
 crash mid Phase 2 can resume from the last successfully-swapped prop.
@@ -1311,7 +1312,9 @@ Per namespace (strategy-prefix + props-suffix):
      **CRITICAL:** otherwise this node serves the old data under the
      new schema → divergence vs other replicas → #10675-shape bug.
 5. Remove every dir on disk with gen < effective.
-6. Remove the tracker dir for `effective`.
+6. Remove the tracker dir for `effective` — unless the index it just
+   promoted is one the schema still advertises as disabled, in which case
+   the tracker is kept and marked `finalized.mig`. See §9.7.
 7. Leave gens > effective alone (in-flight; `DiscoverInFlightReindexTasks`
    handles them).
 
@@ -1330,6 +1333,65 @@ Per namespace (strategy-prefix + props-suffix):
   own — forcing cluster-wide agreement on a per-node implementation
   detail would re-introduce the collisions the per-node gen was
   created to avoid.
+
+### 9.7 The completed-migration record
+
+`enable-filterable`, `enable-searchable` and `enable-rangeable` flip a
+schema flag once the index is built, and the flag lands after the bucket
+does. So on each node there is a window where the bucket is a finished
+index and the schema still says the index is disabled. The startup sweep
+in `ensureBucketsAreRemovedForNonExistentPropertyIndexes` deletes a bucket
+on exactly that signature, and the record is what stops it.
+
+Finalize keeps the tracker in that window and marks it `finalized.mig`. The
+kept dir still carries `tidied.mig`, so every path that preserves a completed
+migration's state reads it as one. Five readers get an arm for the record: the
+startup sweep skips a bucket it names, shard load opens that bucket despite
+the schema flag, the cold-tenant gate reads it as settled rather than as work,
+the end-of-swap trim leaves an older generation's record for the next start,
+and a property-update apply retires the records of the indexes it removes.
+
+Who retires a record:
+
+| Route | When |
+|---|---|
+| The schema flip | At the first shard load *after* the flip lands, not at the flip itself. |
+| A re-submit | The newer generation supersedes it through the `gen < effective` arm above. |
+| Any property update | Its apply removes every index the property still advertises as disabled and retires their records, on a loaded and on a cold tenant alike. |
+| A class drop | Takes the whole shard directory, record included. |
+| An index DELETE | Not the index the record is waiting on: the schema already advertises that index as disabled, so `DeleteClassPropertyIndex` returns without a RAFT write and no apply runs. The promoted bucket stays on disk, invisible to queries, until one of the routes above retires it. |
+
+The apply removes without consulting the record, on purpose: a flag-false
+property apply cannot tell a sibling update inside the window from a DELETE
+after the flip, and declining it would keep a bucket the user dropped. The
+active-task guard in `CheckPropertyUpdate` covers the window instead.
+
+Residue that no route retires promptly, all of it protected rather than lost:
+
+- A task that ends **FAILED or CANCELLED** after this node finalized keeps
+  the record, the bucket and `payload.mig`. Same contract the terminal
+  sweep already documents for tidied state, one state further on.
+- **enable-rangeable** commits its flag from inside `RunSwapOnShard` rather
+  than from the cluster-wide task completion, so a crash between
+  `markTidied` and that commit leaves a record with no flip event to retire
+  it at all. A re-submit, a property update or a class drop does it instead.
+
+`finalized.mig` ships in backups like every other tracker file, so a backup
+taken inside the window restores with the index promoted, hidden by the schema
+and protected by the record; re-submit the index to surface it.
+
+**Downgrade:** an older binary does not read the record, so its first load in
+the window deletes the promoted bucket, the way the startup sweep deletes any
+bucket the schema advertises as disabled. No other data is affected, and a
+re-submit rebuilds the index.
+
+**Upgrade:** an older binary's finalize removes the tracker instead of marking
+it, so a shard whose promotion ran there has no record left and its index is
+gone before a newer binary starts. One such load is enough, and under
+multi-tenancy a tenant activation is one, with no restart. Re-submit the index.
+
+Writes issued during the window are not captured: the index is complete up
+to the swap and misses anything written after it.
 
 ## 10. Per-shard tokenization overlay
 

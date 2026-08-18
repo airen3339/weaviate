@@ -552,7 +552,7 @@ func (l *LazyLoadShard) updatePropertyBuckets(ctx context.Context, eg *enterrors
 	if l.isLoaded() {
 		l.shard.updatePropertyBuckets(ctx, eg, property, payloadReads)
 	} else {
-		// The unloaded path removes bucket dirs by name and reads no payloads.
+		// The unloaded path removes bucket dirs by name; its payload reads go uncounted.
 		l.updateUnloadedPropertyBuckets(ctx, eg, property)
 	}
 }
@@ -567,11 +567,21 @@ func (l *LazyLoadShard) updateUnloadedPropertyBuckets(ctx context.Context,
 		// removes the main bucket dir by name and nothing else, so a cold
 		// tenant's migration and sidecar dirs outlive the property delete.
 		// That is a gap, not a property of unloaded shards.
+		//
+		// One memo for the whole loop, as on the loaded path: one tracker, two types.
+		props := &taskPropsCache{}
 		for _, indexType := range disabledIndexTypes(prop) {
 			mainBucket, ok := mainBucketForPropertyIndex(prop.Name, indexType)
 			if !ok {
 				return fmt.Errorf("cannot remove unloaded %s index for %s property: no main bucket for this index type", indexType, prop.Name)
 			}
+			// The one exception to the by-name-only rule above: a completed
+			// migration's tracker would otherwise survive the delete and have the
+			// tenant's next load re-open the bucket just removed. Retired first, so
+			// a crash leaves a bucket with no tracker, not the reverse.
+			retireFinalizedMigrationDirs(
+				migrationDirsOf(l.pathLSM(), nil, prop.Name, indexType).cachingProps(props),
+				prop.Name, indexType, l.shardOpts.index.logger)
 			if err := l.shard.removeDirIfExists(l.pathLSM(), mainBucket); err != nil {
 				return fmt.Errorf("cannot remove unloaded %s index for %s property: %w", indexType, prop.Name, err)
 			}
@@ -1060,10 +1070,11 @@ func (l *LazyLoadShard) blockLoading() func() {
 // load is what runs [FinalizeCompletedMigrations], so a shard that keeps its
 // data under the ingest sidecar name plus a full backup copy of the bucket it
 // replaced reclaims neither until something hydrates it. One load per tenant
-// per completed migration settles that — finalize removes the tracker dir it
-// answers from, so the next sweep skips the tenant again. A tenant with no
-// migration leftovers at all, which is the population this gate is for, is
-// never loaded.
+// per completed migration settles that — finalize either removes the tracker
+// dir this answers from or marks it a record, which reads as settled either
+// way, so the next sweep skips the tenant again. A tenant with no migration
+// leftovers at all, which is the population this gate is for, is never
+// loaded.
 //
 // Skipping holds only while reindex state arrives through a load. Shutdown does
 // not remove the shard from the index map — [Index.Shutdown] shuts its shards

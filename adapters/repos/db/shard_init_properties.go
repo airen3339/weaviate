@@ -184,10 +184,12 @@ func (s *Shard) updatePropertyBuckets(ctx context.Context,
 			if !ok {
 				return fmt.Errorf("cannot remove %s index for %s property: no main bucket for this index type", indexType, prop.Name)
 			}
+			// Tracker dirs first: the reverse order resurrects the index. Sidecars
+			// stay behind removeBucket, which closes them.
+			s.cleanStaleMigrationDirs(ctx, prop.Name, indexType, props)
 			if err := s.removeBucket(ctx, mainBucket); err != nil {
 				return fmt.Errorf("cannot remove %s index for %s property: %w", indexType, prop.Name, err)
 			}
-			s.cleanStaleMigrationDirs(ctx, prop.Name, indexType, props)
 			s.cleanStaleSidecarDirs(mainBucket)
 		}
 		return nil
@@ -257,6 +259,11 @@ func cleanStaleMigrationDirsAt(ctx context.Context, lsmPath, propName, indexType
 	logger logrus.FieldLogger, props *taskPropsCache,
 ) {
 	scope := migrationDirsOf(lsmPath, nil, propName, indexType).cachingProps(props)
+	// Only DELETE retires a completed migration's tracker — its bucket is
+	// being removed on purpose, and an outliving tracker would have the next
+	// load re-open a dropped index. Other sweeps sharing this helper must
+	// preserve it instead.
+	retireFinalizedMigrationDirs(scope, propName, indexType, logger)
 	if err := cleanStaleMigrationDirsIn(ctx, scope, logger); err != nil && ctx.Err() == nil {
 		// Logged and dropped here only: the DELETE this serves has already
 		// removed the bucket, and the next re-enable fails loudly on the stale
@@ -267,6 +274,52 @@ func cleanStaleMigrationDirsAt(ctx context.Context, lsmPath, propName, indexType
 		// the tenant count.
 		logger.WithField("path", filepath.Join(lsmPath, ".migrations")).
 			Errorf("stale-state cleanup after index DELETE: %v", err)
+	}
+}
+
+// retireFinalizedMigrationDirs removes the trackers of migrations completed on
+// this shard whose promoted bucket is the one an index DELETE just removed.
+// Completion is spelled `tidied.mig` / `merged.mig`, exactly as the shield
+// spells it: one signal honoured and the other ignored keeps a deleted index.
+//
+// Scoped by the promoted bucket, not by the deleted index type's tracker
+// scope — that scope can name strategies promoting a different index's
+// bucket (a filterable drop reaches filterable_to_rangeable trackers too),
+// and retiring those would unshield a bucket nobody asked to delete.
+func retireFinalizedMigrationDirs(scope migrationDirScope, propName, indexType string,
+	logger logrus.FieldLogger,
+) {
+	mainBucket, ok := mainBucketForPropertyIndex(propName, indexType)
+	if !ok {
+		return
+	}
+	migrationsRoot := filepath.Join(scope.lsmPath, ".migrations")
+	names, err := scope.dirs.list(migrationsRoot)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logger.WithField("path", migrationsRoot).Errorf("index DELETE could not read the migrations dir: %v; a completed migration's tracker may survive it and have the next load re-open the removed bucket", err)
+		}
+		return
+	}
+	for _, name := range names {
+		if !scope.inScope(name) {
+			continue
+		}
+		dirPath := filepath.Join(migrationsRoot, name)
+		if !fileExistsInDir(dirPath, "tidied.mig") && !fileExistsInDir(dirPath, "merged.mig") {
+			continue
+		}
+		// One property per tracker today (submitReindexTask sends a one-element
+		// list), so the whole dir belongs to the index this DELETE removes.
+		suffixes := migrationSuffixes(name)
+		if suffixes == nil || suffixes.sourceBucketName(propName) != mainBucket {
+			continue
+		}
+		if err := os.RemoveAll(dirPath); err != nil {
+			logger.WithField("path", dirPath).
+				Errorf("failed to remove the completed-migration record of an index removed by DELETE: %v; "+
+					"the next shard load will keep the removed bucket's directory until it is removed manually", err)
+		}
 	}
 }
 

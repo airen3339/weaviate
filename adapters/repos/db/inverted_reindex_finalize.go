@@ -12,14 +12,23 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/weaviate/weaviate/entities/models"
 )
+
+// finalizedSentinel marks a tracker's promotion as done. Written only when
+// the schema still advertises the promoted index as disabled, so the tracker
+// survives until an owner (schema flip, re-submit, or DELETE) retires it.
+const finalizedSentinel = "finalized.mig"
 
 // nextMigrationGeneration returns the per-node generation `N` a new
 // migration on (migrationDirPrefix, propNamesSuffix) should use on this
@@ -212,7 +221,11 @@ func fileExistsInDir(dirPath, fileName string) bool {
 //     schema → divergence vs other replicas → #10675-shape bug.
 //   - Remove every dir on disk (sidecars + tracker) with gen < effective
 //     — these are pre-`effective` data, no longer referenced.
-//   - Remove the tracker dir for `effective` itself.
+//   - Remove the tracker dir for `effective` itself, UNLESS the index it
+//     just promoted is one `class` still advertises as disabled — the
+//     cluster flips that flag only once every replica has swapped, so until
+//     then the tracker is the only note that the bucket is a finished index,
+//     not garbage. Kept and marked `finalized.mig`; see [finalizeEffectiveGen].
 //   - If neither `T` nor `M` exists, do nothing — any earlier-stage
 //     in-flight migration on disk is the recovery path's
 //     responsibility ([DiscoverInFlightReindexTasks]).
@@ -225,7 +238,7 @@ func fileExistsInDir(dirPath, fileName string) bool {
 // (via DTM) marking tidied while the directory renames are deferred to
 // the next startup when no buckets are loaded. See
 // `docs/runtime-reindex.md` for the rationale.
-func FinalizeCompletedMigrations(lsmPath string, logger logrus.FieldLogger) {
+func FinalizeCompletedMigrations(lsmPath string, class *models.Class, logger logrus.FieldLogger) {
 	migrationsDir := filepath.Join(lsmPath, ".migrations")
 	entries, err := os.ReadDir(migrationsDir)
 	if err != nil {
@@ -334,10 +347,11 @@ func FinalizeCompletedMigrations(lsmPath string, logger logrus.FieldLogger) {
 			migDir := filepath.Join(migrationsDir, g.dirName)
 			switch {
 			case g.gen == effective:
-				finalizeMigrationDir(lsmPath, migDir, g.dirName, logger)
-				// finalizeMigrationDir performs the ingest→canonical
-				// rename + backup removal. We also remove the tracker
-				// dir itself: its sentinels have done their job.
+				if !finalizeEffectiveGen(lsmPath, migDir, g.dirName, class, logger) {
+					continue
+				}
+				// Nothing is waiting on the record anymore: the sentinels
+				// have done their job.
 				if err := os.RemoveAll(migDir); err != nil {
 					logger.WithField("path", migDir).
 						Warnf("reindex finalize: failed to remove finalized tracker dir: %v", err)
@@ -362,6 +376,224 @@ func FinalizeCompletedMigrations(lsmPath string, logger logrus.FieldLogger) {
 			}
 		}
 	}
+}
+
+// finalizeEffectiveGen promotes the effective generation's ingest dirs to
+// their canonical names and reports whether its tracker dir may now be
+// removed. Four outcomes keep the record honest:
+//
+//   - Promotion failed for a property: tracker stays UNMARKED so the next
+//     start retries it; `tidied.mig` keeps the promoted buckets shielded
+//     meanwhile.
+//   - Nothing was promoted and no dir is left to promote from: the tracker is
+//     removed, since the index a record would revive is gone from disk.
+//   - Promotion succeeded, schema already advertises the index: tracker is
+//     removed by the caller.
+//   - Promotion succeeded, schema still advertises it disabled: tracker is
+//     marked `finalized.mig` and kept, retired later by the schema flip, a
+//     re-submit, or an index DELETE.
+//
+// A marked tracker is never promoted again — no start past the first reaches
+// the exclusive create.
+func finalizeEffectiveGen(lsmPath, migDir, migName string, class *models.Class,
+	logger logrus.FieldLogger,
+) bool {
+	if fileExistsInDir(migDir, finalizedSentinel) {
+		return !migrationAwaitsSchemaFlip(migDir, migName, class)
+	}
+	promoted, err := finalizeMigrationDir(lsmPath, migDir, migName, logger)
+	switch {
+	case errors.Is(err, errUnfinalizableTracker):
+		logger.WithField("migration", migName).Warnf("reindex finalize: %v; the promoted state is deliberately retained", err)
+		return false
+	case err != nil:
+		logger.WithField("migration", migName).
+			Errorf("reindex finalize: promotion did not complete for every property; "+
+				"keeping the tracker unmarked so the next start retries it: %v", err)
+		return false
+	case !promoted:
+		logger.WithField("migration", migName).Warn("reindex finalize: promotion left no index dir behind; removing the tracker")
+		return true
+	}
+	if !migrationAwaitsSchemaFlip(migDir, migName, class) {
+		return true
+	}
+	if err := writeFinalizedMarker(migDir); err != nil {
+		logger.WithField("migration", migName).
+			Errorf("reindex finalize: failed to record the completed promotion; "+
+				"keeping the tracker so the next start records it: %v", err)
+		return false
+	}
+	logger.WithField("migration", migName).
+		Info("reindex finalize: index promoted while its schema flag is still disabled; " +
+			"keeping the record until the schema flip, a re-submit, or an index drop retires it")
+	return false
+}
+
+// writeFinalizedMarker records a completed promotion. Exclusive create: a
+// marker that already exists belongs to an earlier load, and
+// [finalizeEffectiveGen] never reaches here in that case.
+func writeFinalizedMarker(migDir string) error {
+	f, err := os.OpenFile(filepath.Join(migDir, finalizedSentinel),
+		os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", finalizedSentinel, err)
+	}
+	_, werr := f.WriteString(time.Now().UTC().Format(time.RFC3339Nano))
+	if err := errors.Join(werr, f.Close()); err != nil {
+		return fmt.Errorf("finish %s: %w", finalizedSentinel, err)
+	}
+	return nil
+}
+
+// migrationAwaitsSchemaFlip reports whether the tracker at migDir promoted an
+// index that class still advertises as disabled on at least one targeted
+// property. "Disabled" means an explicit false, matching what the startup
+// sweep deletes on ([propertyDeleteIndexHelper.isPropertyIndexRemoved]); a
+// nil flag needs no record.
+func migrationAwaitsSchemaFlip(migDir, migName string, class *models.Class) bool {
+	indexType := awaitingFlipIndexType(migName)
+	if indexType == "" || class == nil {
+		return false
+	}
+	props, err := readMigrationProps(migDir)
+	if err != nil || len(props) == 0 {
+		// Without the property list nothing can name the flag this record is
+		// waiting for. Keeping it costs a directory; dropping it would
+		// unshield a promoted bucket for the next start's sweep.
+		return true
+	}
+	for _, propName := range props {
+		for _, prop := range class.Properties {
+			if prop == nil || prop.Name != propName {
+				continue
+			}
+			if flag := propertyIndexFlag(prop, indexType); flag != nil && !*flag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// awaitingFlipIndexType names the property index whose schema flag a
+// migration dir's strategy switches on once the whole cluster has swapped.
+// The empty string means the strategy flips no flag, so a promotion of it is
+// never ahead of the schema and its record is never retained.
+//
+// [allMigrationDirPrefixes] enumerates every prefix this build knows, and
+// TestEveryMigrationDirPrefixHasARetentionVerdict pins that each one is
+// answered here on purpose rather than by falling through.
+func awaitingFlipIndexType(migName string) string {
+	switch {
+	case strings.HasPrefix(migName, MigrationDirPrefixEnableFilterable):
+		return "filterable"
+	case strings.HasPrefix(migName, MigrationDirPrefixEnableSearchable):
+		return "searchable"
+	// Shared by enable-rangeable and repair-rangeable (see rangeable.go). The
+	// answer is deliberately blind to which: repair runs with the flag already
+	// true, so it never satisfies the predicate and never needs a record.
+	case strings.HasPrefix(migName, MigrationDirPrefixFilterableToRangeable):
+		return "rangeable"
+	}
+	return ""
+}
+
+// propertyIndexFlag returns the schema flag that advertises one index type of
+// a property. Nil for an index type with no flag of its own, and for a flag
+// the class never set.
+func propertyIndexFlag(prop *models.Property, indexType string) *bool {
+	switch indexType {
+	case "filterable":
+		return prop.IndexFilterable
+	case "searchable":
+		return prop.IndexSearchable
+	case "rangeable":
+		return prop.IndexRangeFilters
+	}
+	return nil
+}
+
+// finalizedMigrationIndexes returns, per property, the index types a
+// completed migration already promoted on the shard at lsmPath while the
+// schema still advertises them as disabled.
+//
+// Read at shard load to open those buckets: without it they sit on disk
+// unopened, invisible to reads and to the loaded-bucket backup walker, until
+// the cluster flips the flag.
+func finalizedMigrationIndexes(lsmPath string) map[string]map[string]struct{} {
+	migrationsDir := filepath.Join(lsmPath, ".migrations")
+	entries, err := os.ReadDir(migrationsDir)
+	if err != nil {
+		return nil
+	}
+	var out map[string]map[string]struct{}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		indexType := awaitingFlipIndexType(entry.Name())
+		if indexType == "" {
+			continue
+		}
+		migDir := filepath.Join(migrationsDir, entry.Name())
+		// A record without the completion the shield reads would open a bucket nothing protects.
+		if !fileExistsInDir(migDir, finalizedSentinel) ||
+			(!fileExistsInDir(migDir, "tidied.mig") && !fileExistsInDir(migDir, "merged.mig")) {
+			continue
+		}
+		props, err := readMigrationProps(migDir)
+		if err != nil {
+			continue
+		}
+		for _, propName := range props {
+			if out == nil {
+				out = map[string]map[string]struct{}{}
+			}
+			if out[propName] == nil {
+				out[propName] = map[string]struct{}{}
+			}
+			out[propName][indexType] = struct{}{}
+		}
+	}
+	return out
+}
+
+// classWithPromotedIndexes returns class with the index flags of every
+// already-promoted-but-not-yet-advertised index forced on, so the shard opens
+// those buckets. The input class is left untouched: it is the schema every
+// other reader on this node still answers from, and forcing a flag there
+// would advertise the index before the cluster agreed to.
+func classWithPromotedIndexes(class *models.Class, promoted map[string]map[string]struct{}) *models.Class {
+	if class == nil || len(promoted) == 0 {
+		return class
+	}
+	out := *class
+	out.Properties = make([]*models.Property, len(class.Properties))
+	copy(out.Properties, class.Properties)
+	for i, prop := range out.Properties {
+		if prop == nil {
+			continue
+		}
+		indexTypes, ok := promoted[prop.Name]
+		if !ok {
+			continue
+		}
+		forced := *prop
+		enabled := true
+		for indexType := range indexTypes {
+			switch indexType {
+			case "filterable":
+				forced.IndexFilterable = &enabled
+			case "searchable":
+				forced.IndexSearchable = &enabled
+			case "rangeable":
+				forced.IndexRangeFilters = &enabled
+			}
+		}
+		out.Properties[i] = &forced
+	}
+	return &out
 }
 
 // writeRecoveryTidiedSentinels is the recovery-path equivalent of the
@@ -467,19 +699,34 @@ func reindexSuffixForFinalize(namespace string) string {
 	return ""
 }
 
-func finalizeMigrationDir(lsmPath, migDir, migName string, logger logrus.FieldLogger) {
-	// Only finalize if both swapped and tidied sentinels exist.
+var errUnfinalizableTracker = errors.New("no start can finalize this tracker")
+
+// finalizeMigrationDir renames every property's ingest dir to its canonical
+// name and removes the backup dir it replaced.
+//
+// The bool reports whether any property ended with its canonical dir on disk —
+// the only evidence a record may rest on, since absent ingest and backup dirs
+// are ambiguous between "promoted earlier" and "destroyed in between". A
+// non-nil error means at least one property is NOT promoted; the caller must
+// not mark the tracker finalized on that answer, or a later start will trust
+// the record instead of retrying.
+func finalizeMigrationDir(lsmPath, migDir, migName string, logger logrus.FieldLogger) (bool, error) {
+	// A missing sentinel means a tracker nothing can promote from — callers
+	// reach here at the effective generation, where both are already present.
 	if !fileExists(filepath.Join(migDir, "swapped.mig")) {
-		return
+		return false, fmt.Errorf("tracker has no swapped.mig")
 	}
 	if !fileExists(filepath.Join(migDir, "tidied.mig")) {
-		return
+		return false, fmt.Errorf("tracker has no tidied.mig")
 	}
 
 	// Read properties from the migration.
 	props, err := readMigrationProps(migDir)
-	if err != nil || len(props) == 0 {
-		return
+	if err != nil {
+		return false, fmt.Errorf("%w: read properties.mig: %w", errUnfinalizableTracker, err)
+	}
+	if len(props) == 0 {
+		return false, fmt.Errorf("%w: properties.mig names no property", errUnfinalizableTracker)
 	}
 
 	// Determine bucket naming from migration dir name. The migration dir
@@ -489,17 +736,21 @@ func finalizeMigrationDir(lsmPath, migDir, migName string, logger logrus.FieldLo
 	// to find the matching on-disk sidecar dirs.
 	suffixes := migrationSuffixes(migName)
 	if suffixes == nil {
-		return
+		return false, fmt.Errorf("no bucket naming scheme for this migration")
 	}
 	_, gen, ok := parseMigrationDirName(migName)
 	if !ok {
 		// Defensive — every dir on disk should carry the gen suffix.
-		return
+		return false, fmt.Errorf("tracker name carries no generation suffix")
 	}
 	genTail := "_" + strconv.Itoa(gen)
 
 	logger = logger.WithField("migration", migName)
 
+	// One property failing must not skip the rest: every one of them is a
+	// separate index the shard would otherwise come up without.
+	var failures []error
+	promoted := false
 	for _, propName := range props {
 		mainName := suffixes.sourceBucketName(propName)
 		ingestDir := filepath.Join(lsmPath, mainName+suffixes.ingestSuffix+genTail)
@@ -511,6 +762,7 @@ func finalizeMigrationDir(lsmPath, migDir, migName string, logger logrus.FieldLo
 			if err := os.RemoveAll(backupDir); err != nil {
 				logger.WithField("dir", backupDir).
 					Errorf("finalize: failed to remove backup dir: %v", err)
+				failures = append(failures, fmt.Errorf("remove backup dir of %q: %w", propName, err))
 				continue
 			}
 			logger.WithField("dir", backupDir).Debug("finalize: removed backup dir")
@@ -525,12 +777,15 @@ func finalizeMigrationDir(lsmPath, migDir, migName string, logger logrus.FieldLo
 			if err := os.Rename(ingestDir, mainDir); err != nil {
 				logger.WithField("from", ingestDir).WithField("to", mainDir).
 					Errorf("finalize: failed to rename ingest dir: %v", err)
+				failures = append(failures, fmt.Errorf("promote ingest dir of %q: %w", propName, err))
 				continue
 			}
 			logger.WithField("from", ingestDir).WithField("to", mainDir).
 				Debug("finalize: renamed ingest dir to main")
 		}
+		promoted = promoted || fileExists(mainDir)
 	}
+	return promoted, errors.Join(failures...)
 }
 
 func readMigrationProps(migDir string) ([]string, error) {

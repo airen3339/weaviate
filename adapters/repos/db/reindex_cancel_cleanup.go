@@ -348,6 +348,12 @@ func hasStalePartialReindexState(
 		if !matched {
 			continue
 		}
+		if fileExistsInDir(filepath.Join(lsmPath, ".migrations", name), finalizedSentinel) {
+			// A finalized record is settled: nothing for a sweep to remove or a
+			// load to reclaim. Without this arm, every sweep would hydrate every
+			// cold tenant carrying one.
+			continue
+		}
 		if preservedGens == nil {
 			preservedGens = completedMigrationGens(scope)
 		}
