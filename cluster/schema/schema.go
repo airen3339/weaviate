@@ -301,9 +301,21 @@ func (s *schema) CopyShardingState(class string) (*sharding.State, uint64) {
 	if meta == nil {
 		return nil, 0
 	}
-	shardingState := meta.Sharding.DeepCopy()
 
-	return &shardingState, meta.version()
+	// metaClass() drops the schema-map lock before returning, so both reads
+	// need the class lock, and the same hold: otherwise state and version can
+	// come from either side of an apply.
+	var (
+		shardingState sharding.State
+		version       uint64
+	)
+	_ = meta.RLockGuard(func(_ *models.Class, state *sharding.State) error {
+		shardingState = state.DeepCopy()
+		version = meta.version()
+		return nil
+	})
+
+	return &shardingState, version
 }
 
 func (s *schema) GetShardsStatus(class, tenant string) (models.ShardStatusList, error) {
