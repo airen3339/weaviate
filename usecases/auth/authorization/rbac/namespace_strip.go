@@ -277,14 +277,18 @@ func StaticAPIKeyUsers(conf config.Authentication) []string {
 	return conf.APIKey.Users
 }
 
-// ValidateNamespaceStrip runs the stripNamespaces path of [Manager.Restore]
-// against blob without changing any state, returning the same collision error a
-// real strip-restore would hit. It needs no casbin store, so the backup
-// coordinator can reject a doomed restore before any node stages data.
-//
-// staticAPIKeyUsers must be the same list the nodes will strip with, which is
-// the restoring cluster's configured static API key users.
+// ValidateNamespaceStrip runs the strip path of [Manager.Restore] against blob
+// without changing state, returning the collision error a real strip would hit.
+// staticAPIKeyUsers is the restoring cluster's configured list.
 func ValidateNamespaceStrip(blob []byte, staticAPIKeyUsers []string) error {
+	return ValidateSnapshot(blob, true, staticAPIKeyUsers)
+}
+
+// ValidateSnapshot runs the checks [Manager.Restore] makes before it clears
+// the policy store, without clearing it: the decode, plus the strip when
+// stripNamespaces is set. Restore has no version check of its own, so with the
+// strip off only the decode runs.
+func ValidateSnapshot(blob []byte, stripNamespaces bool, staticAPIKeyUsers []string) error {
 	// Restore treats an empty snapshot as a no-op.
 	if len(blob) == 0 {
 		return nil
@@ -293,6 +297,62 @@ func ValidateNamespaceStrip(blob []byte, staticAPIKeyUsers []string) error {
 	if err := json.Unmarshal(blob, &snap); err != nil {
 		return fmt.Errorf("restore snapshot: decode json: %w", err)
 	}
+	if !stripNamespaces {
+		return nil
+	}
 	_, err := stripRBACSnapshot(snap, staticAPIKeyUsers)
 	return err
+}
+
+// ReferencedNamespaces returns every namespace the snapshot names: the
+// snapshot's own Namespaces list, plus the prefixes of its "db:" user
+// subjects. The list is written by the source cluster, the only side that can
+// tell a namespace prefix from a colon inside a global id such as the OIDC
+// subject "urn:foo", and it covers role names, resource paths, and OIDC
+// subjects. It leaves db subjects out (see referencedNamespaces), so they are
+// read here: a dynamic user name cannot contain a colon, so a colon there
+// always marks a namespace. The restoring cluster's static API key users are
+// the exception. A blob from before the list existed gets no checking beyond
+// its db subjects; namespaced backups predating the list are unsupported.
+func ReferencedNamespaces(blob []byte, staticAPIKeyUsers []string) ([]string, error) {
+	if len(blob) == 0 {
+		return nil, nil
+	}
+	snap := snapshot{}
+	if err := json.Unmarshal(blob, &snap); err != nil {
+		return nil, fmt.Errorf("restore snapshot: decode json: %w", err)
+	}
+
+	staticUsers := make(map[string]struct{}, len(staticAPIKeyUsers))
+	for _, user := range staticAPIKeyUsers {
+		staticUsers[user] = struct{}{}
+	}
+
+	seen := map[string]struct{}{}
+	add := func(name string) {
+		if ns := namespacing.NamespaceFromQualified(name); ns != "" {
+			seen[ns] = struct{}{}
+		}
+	}
+
+	for _, g := range snap.GroupingPolicy {
+		if len(g) == 0 {
+			continue
+		}
+		user, prefix, err := conv.GetUserAndPrefix(g[0])
+		if err != nil || prefix != string(authentication.AuthTypeDb) {
+			continue
+		}
+		if _, ok := staticUsers[user]; ok {
+			continue
+		}
+		add(user)
+	}
+
+	for _, ns := range snap.Namespaces {
+		if ns != "" {
+			seen[ns] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
 }
