@@ -64,10 +64,10 @@ import (
 // for the entire cluster while peer nodes still served the old bucket.
 //
 // Callers that need to observe the post-migration state synchronously
-// should poll /v1/indexes, which has a "finalize-window" override
-// (mergeReindexStatus in adapters/handlers/rest/handlers_indexes.go) that
-// surfaces "indexing@100%" during this brief window so the UI does not
-// flash "ready" with the pre-migration schema.
+// should poll /v1/schema/{class}/indexes. It reads the task list and the
+// property's schema flags from the node that answers, task list first, so
+// the flags it reports are never the older of the two. /v1/tasks is
+// leader-routed, so a status read from it can outrun this node's schema.
 func TestSingleNode_FinishedStatusRaceWithSchemaFlag(t *testing.T) {
 	ctx := context.Background()
 
