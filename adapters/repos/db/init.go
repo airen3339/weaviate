@@ -215,6 +215,7 @@ func (db *DB) init(ctx context.Context) error {
 				DisableDimensionMetrics:      db.config.DisableDimensionMetrics,
 				SelfRecoveryOrchestrator:     db.selfRecoveryOrchestrator,
 				RaftBootstrapComplete:        db.RaftBootstrapComplete,
+				ReplicationFSM:               db.replicationFSM,
 			},
 				inverted.ConfigFromModel(invertedConfig),
 				convertToVectorIndexConfig(class.VectorIndexConfig),
@@ -228,7 +229,6 @@ func (db *DB) init(ctx context.Context) error {
 
 			idx.usageLimits = db.usageLimits
 			idx.db = db
-			idx.SetReplicationFSMReader(db.replicationFSM)
 			db.indexLock.Lock()
 			db.indices[idx.ID()] = idx
 			db.indexLock.Unlock()
