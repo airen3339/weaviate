@@ -1345,11 +1345,12 @@ on exactly that signature, and the record is what stops it.
 
 Finalize keeps the tracker in that window and marks it `finalized.mig`. The
 kept dir still carries `tidied.mig`, so every path that preserves a completed
-migration's state reads it as one. Five readers get an arm for the record: the
+migration's state reads it as one. Six readers get an arm for the record: the
 startup sweep skips a bucket it names, shard load opens that bucket despite
-the schema flag, the cold-tenant gate reads it as settled rather than as work,
-the end-of-swap trim leaves an older generation's record for the next start,
-and a property-update apply retires the records of the indexes it removes.
+the schema flag, shard load also routes writes into it (§9.7.1), the
+cold-tenant gate reads it as settled rather than as work, the end-of-swap trim
+leaves an older generation's record for the next start, and a property-update
+apply retires the records of the indexes it removes.
 
 Who retires a record:
 
@@ -1390,8 +1391,46 @@ it, so a shard whose promotion ran there has no record left and its index is
 gone before a newer binary starts. One such load is enough, and under
 multi-tenancy a tenant activation is one, with no restart. Re-submit the index.
 
-Writes issued during the window are not captured: the index is complete up
-to the swap and misses anything written after it.
+A change-tokenization migration flips no index flag, so the sweep never
+reaches its bucket and none of the above applies to it. What it does leave
+the schema behind on is the tokenization the promoted keys are under, which
+both the write and the query path answer from — so its record is kept on
+that predicate instead, and `payload.mig`'s `targetTokenization` is what
+says when the schema has caught up.
+
+### 9.7.1 Writes during the window
+
+The record also decides where an ordinary write goes while it exists.
+
+Between the local swap and the flip, the write path asks the schema, the
+schema says the property has no such index, and the analyzer drops the
+property — so the write is acked, stored, and missing from the index the
+flip is about to advertise. Nothing repairs it afterwards: the backfill is
+over and the flip does not rescan. The same window under a
+change-tokenization migration analyzes the write under the old tokenization,
+which lands it under keys nothing will look for.
+
+`Shard.writeAnalyzerOverlay` closes both, from a per-shard view armed at the
+two moments the promotion becomes true:
+
+| Armed at | Covers |
+|---|---|
+| The per-property bucket flip in `runtimeSwap` | The in-process window, from the flip until the flag lands. The double-write callbacks that mirror writes into the ingest bucket stay up until the swap returns, so the two mechanisms overlap rather than leave a gap. |
+| Shard init, from the record | The same window across a restart. A node that restarts here has already finished this shard's unit, so no task is dispatched and no scheduler tick is owed — arming has to happen before the shard can take its first write, which is why it reads the record rather than waiting for an event. |
+
+Disarmed by the schema catching up (explicitly in the flip's apply, and
+self-clearing on the next write for any shard the apply did not reach), and
+by the same property-update apply that retires the record, which removes the
+very bucket the writes were going to.
+
+One consequence worth naming: a property whose every index flag is off is
+dropped by the analyzer wholesale, so the migration that builds its first
+index only ever needed one bucket and its hook only creates one. Routing
+writes into it brings back the null-state and property-length arms of the
+write path, which are gated differently than the value arm — the null arm
+has no data-type gate at all, and the length arm is gated on a value rather
+than a type. Arming therefore creates those two buckets first, exactly as
+shard init creates them for a property whose flag is already on.
 
 ## 10. Per-shard tokenization overlay
 

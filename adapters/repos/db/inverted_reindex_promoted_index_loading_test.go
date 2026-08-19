@@ -13,6 +13,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,10 +58,12 @@ func TestClassWithPromotedIndexesForcesOnlyTheRecordedFlags(t *testing.T) {
 		"no records means no copy")
 }
 
-// finalizedMigrationIndexes reads only records, never the trackers of a
+// readFinalizedMigrations reads only records, never the trackers of a
 // migration still in flight, one whose strategy flips no flag, or one whose
-// completion the shield can no longer read.
-func TestFinalizedMigrationIndexesReadsOnlyRecords(t *testing.T) {
+// completion the shield can no longer read. It also tells the two kinds of
+// record apart: one names an index the schema has yet to advertise, the other
+// the tokenization the property's keys are stored under.
+func TestReadFinalizedMigrationsReadsOnlyRecords(t *testing.T) {
 	lsmPath := t.TempDir()
 	plant := func(migName, props string, sentinels ...string) {
 		mkTrackerDir(t, lsmPath, migName, sentinels...)
@@ -76,15 +79,46 @@ func TestFinalizedMigrationIndexesReadsOnlyRecords(t *testing.T) {
 	// A strategy that flips no flag never gets a record; one planted by hand
 	// still names no index to force on.
 	plant("rebuild_searchable_delta_1", "delta", recordedSentinels...)
+	// Retokenize records carry a tokenization, not an index flag.
+	plant("searchable_retokenize_epsilon_1", "epsilon", recordedSentinels...)
+	writeRecoveryPayload(t, lsmPath, "searchable_retokenize_epsilon_1",
+		[]string{"epsilon"}, models.PropertyTokenizationField)
 	// A tracker dir removal that stopped partway can leave the marker without
 	// the completion the shield reads, so forcing this flag on would open a
 	// bucket the next sweep is free to delete.
-	plant("enable_filterable_epsilon_1", "epsilon", finalizedSentinel)
+	plant("enable_filterable_zeta_1", "zeta", finalizedSentinel)
+	// The same torn tracker on the other kind of record arms no tokenization
+	// either, for the same reason.
+	plant("searchable_retokenize_eta_1", "eta", finalizedSentinel)
+	writeRecoveryPayload(t, lsmPath, "searchable_retokenize_eta_1",
+		[]string{"eta"}, models.PropertyTokenizationField)
+
+	finalized := readFinalizedMigrations(lsmPath)
 
 	assert.Equal(t, map[string]map[string]struct{}{
 		"alpha": {"filterable": {}, "rangeable": {}},
 		"beta":  {"filterable": {}},
-	}, finalizedMigrationIndexes(lsmPath))
+	}, finalized.indexes)
+	assert.Equal(t, map[string]string{
+		"epsilon": models.PropertyTokenizationField,
+	}, finalized.tokenizations)
+}
+
+// writeRecoveryPayload plants the payload.mig a migration's own bookkeeping
+// would have written, in the shape [readRecoveryPayloadFields] parses.
+func writeRecoveryPayload(t *testing.T, lsmPath, migName string,
+	props []string, targetTokenization string,
+) {
+	t.Helper()
+	rec := reindexRecoveryRecord{Payload: ReindexTaskPayload{
+		Properties:         props,
+		TargetTokenization: targetTokenization,
+	}}
+	encoded, err := json.Marshal(rec)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(
+		filepath.Join(lsmPath, ".migrations", migName, reindexRecoveryPayloadFile),
+		encoded, 0o644))
 }
 
 // A bucket the shard does not open is invisible to reads and to the backup
